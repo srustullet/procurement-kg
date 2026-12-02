@@ -53,6 +53,46 @@ New in the full model
 * award_criteria.csv also carries idprocedimento and numLot as separate columns (the parts of
   criterionKey), so they can be separate properties on the node.
 
+Type nodes (HAS_TYPE)
+---------------------
+* ONE generic node file, types.csv: typeKey = kind|value, kind = the ORIGINAL column name
+  (e.g. tipoprocedimento), value = the original text. The kind is part of the key because the
+  same text can exist in two columns (e.g. "Outros" in tipoContrato and in
+  criterioAdjudicacaoTipoFator).
+* Seven kinds (see TYPE_KINDS): tipoprocedimento (Procedure), tipoContrato / tipoFimContrato /
+  TipoMEC (Contract), TipoAnuncio (Announcement), tipoEntidade (Organisation),
+  criterioAdjudicacaoTipoFator (AwardCriterion). criterioAdjudicacaoTipo stays a property.
+* An empty value creates NO Type node and NO link.
+* tipoContrato is the only multi-value column: one cell can hold 2-3 values separated by a
+  NEW LINE. The cell is split BEFORE clean() (clean() would turn the new line into a space and
+  merge the values), so a contract gets one HAS_TYPE link per value. The Contract property
+  tipoContrato keeps the whole text (cleaned), as before.
+* Five relationship files, one per start node: rel_procedure_has_type.csv,
+  rel_contract_has_type.csv, rel_announcement_has_type.csv, rel_organisation_has_type.csv,
+  rel_criterion_has_type.csv. For Procedure, Announcement, Organisation and AwardCriterion the
+  link is built from the finished node rows, so it always equals the node property (first
+  value wins, as for the property).
+
+Place nodes (EXECUTED_IN, LOCATED_IN, WITHIN)
+---------------------------------------------
+* ONE generic node file, places.csv: placeKey = kind|code, kind (country, nuts1, nuts2, nuts3),
+  code, name. Same rules as the Cypher that was run in Aura (todo L5-L9).
+* The countries (all 40 of the table), the nuts1 and the nuts2 nodes (names that are not in the
+  contract file) come from a REFERENCE FILE, --places-ref (default data/places_ref.csv, columns
+  placeKey,kind,code,name,nutsPrefix), exported from Aura. nuts3 nodes come from the data.
+* rel_executed_in.csv: Contract -> nuts3, from Contract.NUTs. The cell holds several blocks
+  "CODE - Name" separated by a space (often repeated): split on " - ", code = last 5 characters of
+  each piece before the last. One link per DISTINCT code per contract.
+* rel_located_in.csv: Organisation -> Place. From NUTsCod: level by code length (2 country, 3
+  nuts1, 4 nuts2, 5 nuts3; the country code "PT" goes to country PRT through nutsPrefix).
+  From codPais: country|codPais. If codPais is empty, Pais (a name) is matched to the country name.
+* rel_within.csv: Place -> parent Place. nuts3 -> nuts2 by left(code,4) if it exists, else nuts1 by
+  left(code,3), else the country by left(code,2) = nutsPrefix; nuts2 -> nuts1 by left(code,3);
+  nuts1 -> country by left(code,2).
+* nuts3 name: the contract-side name wins, then the organisation-side name (a backslash before the slash is removed).
+* The extra property nutsPrefix on country nodes in Aura is not written to places.csv (it was
+  only a helper for the WITHIN step).
+
 FIELD NAMES THAT HAD PROBLEMS (old name in the importer / practice script -> name used now)
 ------------------------------------------------------------------------------------------
   Announcement  idAnuncio -> IDAnuncio, tipoAnuncio -> TipoAnuncio (the importer lowercased the first letter)
@@ -140,7 +180,33 @@ FILES = {
     "rel_under.csv": ["idcontrato", "numAcordoQuadro"],
     "rel_has_lot.csv": ["idprocedimento", "lotKey"],
     "rel_has_criterion.csv": ["lotKey", "criterionKey"],
+    # Generic Type node + HAS_TYPE relationships (see the docstring)
+    "types.csv": ["typeKey", "kind", "value"],
+    "rel_procedure_has_type.csv": ["idprocedimento", "typeKey"],
+    "rel_contract_has_type.csv": ["idcontrato", "typeKey"],
+    "rel_announcement_has_type.csv": ["IDAnuncio", "typeKey"],
+    "rel_organisation_has_type.csv": ["key", "typeKey"],
+    "rel_criterion_has_type.csv": ["criterionKey", "typeKey"],
+    # Place nodes + EXECUTED_IN / LOCATED_IN / WITHIN relationships (see the docstring)
+    "places.csv": ["placeKey", "kind", "code", "name"],
+    "rel_executed_in.csv": ["idcontrato", "placeKey"],
+    "rel_located_in.csv": ["key", "placeKey"],
+    "rel_within.csv": ["childKey", "parentKey"],
 }
+
+# Contract columns that become Type nodes. tipoContrato is the only one whose cell can hold
+# several values (separated by a new line).
+CONTRACT_TYPE_KINDS = ["tipoContrato", "tipoFimContrato", "TipoMEC"]
+MULTI_VALUE_KINDS = {"tipoContrato"}
+# Nodes whose type comes from a finished node row:
+# (node file, kind = column in that file, id column in that file, relationship file)
+NODE_TYPE_SOURCES = [
+    ("procedures.csv", "tipoprocedimento", "idprocedimento", "rel_procedure_has_type.csv"),
+    ("announcements.csv", "TipoAnuncio", "IDAnuncio", "rel_announcement_has_type.csv"),
+    ("organisations.csv", "tipoEntidade", "key", "rel_organisation_has_type.csv"),
+    ("award_criteria.csv", "criterioAdjudicacaoTipoFator", "criterionKey", "rel_criterion_has_type.csv"),
+]
+TYPE_REL_FILES = ["rel_contract_has_type.csv"] + [source[3] for source in NODE_TYPE_SOURCES]
 
 KEY_START = re.compile(r"^[A-Za-z]+=")          # a line that begins a new entity
 FIELD_SPLIT = re.compile(r"\|(?=[A-Za-z]+=)")   # "|" followed by "key="
@@ -157,6 +223,13 @@ def open_input(path):
 def clean(value):
     """Collapse any whitespace (new lines, tabs) to one space: keeps each CSV row on one line."""
     return re.sub(r"\s+", " ", value or "").strip()
+
+
+def split_values(value):
+    """Split a multi-value cell on its NEW LINES, clean each part, drop empty parts and
+    repeated parts. Must run on the RAW cell: clean() would merge the lines into one text."""
+    parts = (clean(part) for part in (value or "").split("\n"))
+    return list(dict.fromkeys(part for part in parts if part))
 
 
 def iso_date(value):
@@ -235,6 +308,111 @@ def parse_bidders(cell):
     return bidders
 
 
+# ---------------------------------------------------------------- places
+NUTS_CODE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}$")      # a NUTS 3 code: 5 characters
+PLACE_LEVELS = {2: "country", 3: "nuts1", 4: "nuts2", 5: "nuts3"}   # level by code length
+
+
+def parse_nuts_blocks(cell):
+    """Contract.NUTs -> ([(code, name), ...], number_of_bad_codes).
+    The cell is "CODE - Name CODE - Name ...": split on " - "; the code of block i is the last 5
+    characters of piece i; the name of block i is piece i+1 without its last 5 characters (the next
+    code), except for the last piece, which is only a name. Same parsing as the Aura check L5-proof."""
+    pieces = clean(cell).split(" - ")
+    blocks, bad = [], 0
+    for i in range(len(pieces) - 1):
+        code = pieces[i][-5:]
+        name = pieces[i + 1] if i + 1 == len(pieces) - 1 else pieces[i + 1][:-5]
+        if NUTS_CODE.match(code):
+            blocks.append((code, name.strip()))
+        else:
+            bad += 1
+    return blocks, bad
+
+
+def load_place_ref(path):
+    """Read the reference file exported from Aura: placeKey,kind,code,name,nutsPrefix."""
+    if not path or not os.path.exists(path):
+        print(f"WARNING: places reference file not found ({path}): place files stay empty.")
+        return {}
+    with open(path, encoding="utf-8-sig", newline="") as handle:
+        return {r["placeKey"]: r for r in csv.DictReader(handle)}
+
+
+def build_places(orgs, contract_names, place_ref):
+    """Build the Place nodes and the LOCATED_IN and WITHIN rows from the finished organisation
+    records (`orgs`) and the names found in Contract.NUTs (`contract_names`: code -> name).
+    Returns (node_rows, located_rows, within_rows, stats)."""
+    stats = Counter()
+    nodes = {}                    # placeKey -> [placeKey, kind, code, name]
+    prefix_to_country = {}        # NUTS prefix (PT) -> country code (PRT)
+    country_by_name = {}          # Portuguese country name -> country code
+
+    # Countries, nuts1 and nuts2 come from the reference file (all of them, as in Aura).
+    for ref in place_ref.values():
+        if ref["kind"] in ("country", "nuts1", "nuts2"):
+            nodes[ref["placeKey"]] = [ref["placeKey"], ref["kind"], ref["code"], ref["name"]]
+        if ref["kind"] == "country":
+            if ref.get("nutsPrefix"):
+                prefix_to_country[ref["nutsPrefix"]] = ref["code"]
+            country_by_name[ref["name"]] = ref["code"]
+
+    def ensure(code, name):
+        """Create the node for this code if missing; a name already set is never replaced."""
+        kind = PLACE_LEVELS.get(len(code))
+        if kind is None or kind == "country":
+            return None
+        key = f"{kind}|{code}"
+        if key not in nodes:
+            nodes[key] = [key, kind, code, name]
+        elif name and not nodes[key][3]:
+            nodes[key][3] = name
+        return key
+
+    for code, name in contract_names.items():            # contract-side names first
+        ensure(code, name)
+
+    located = []
+    for key, rec in orgs.items():
+        code = rec["NUTsCod"]
+        if code:
+            kind = PLACE_LEVELS.get(len(code))
+            if kind == "country":                          # "PT" -> country|PRT
+                ccode = prefix_to_country.get(code)
+                target = f"country|{ccode}" if ccode else None
+            else:
+                target = ensure(code, rec["NUTsDesc"].replace("\\/", "/")) if kind else None
+            if target in nodes:
+                located.append([key, target])
+            else:
+                stats["organisations: NUTsCod without a Place"] += 1
+        if rec["codPais"]:
+            target = "country|" + rec["codPais"]
+        elif rec["Pais"] and rec["Pais"] in country_by_name:
+            target = "country|" + country_by_name[rec["Pais"]]
+        else:
+            target = None
+        if target in nodes:
+            located.append([key, target])
+        elif rec["codPais"] or rec["Pais"]:
+            stats["organisations: country not in the reference table"] += 1
+
+    within = []
+    for key, (_, kind, code, _name) in nodes.items():
+        if kind == "country":
+            continue
+        candidates = {"nuts3": [("nuts2", code[:4]), ("nuts1", code[:3])],
+                      "nuts2": [("nuts1", code[:3])], "nuts1": []}[kind]
+        parent = next((f"{k}|{c}" for k, c in candidates if f"{k}|{c}" in nodes), None)
+        if parent is None and prefix_to_country.get(code[:2]):
+            parent = "country|" + prefix_to_country[code[:2]]
+        if parent in nodes:
+            within.append([key, parent])
+        else:
+            stats["places without a parent"] += 1
+    return list(nodes.values()), located, within, stats
+
+
 # ---------------------------------------------------------------- choosing rows
 def coverage_items(row, columns):
     """Names of everything this row 'covers': every filled column plus a few extra facts."""
@@ -309,13 +487,15 @@ def load_rows(path, ids):
 
 
 # ---------------------------------------------------------------- building CSV rows
-def build(rows):
+def build(rows, place_ref=None):
     """Turn the chosen contract rows into the rows of every output file."""
     out = {name: [] for name in FILES}
     seen = {name: set() for name in FILES}       # relationship files: no duplicate rows
     node_index = {name: {} for name in FILES}    # node files: key -> position in out[file]
     orgs = {}                                    # organisation key -> properties
     conflicts = Counter()                        # (file, column) -> disagreements between rows
+    contract_names = {}                          # NUTS code -> name seen in Contract.NUTs (first wins)
+    place_stats = Counter()                      # problems found while building places
 
     def add(file, values):
         key = tuple(values)
@@ -347,6 +527,12 @@ def build(rows):
                 conflicts[("organisations.csv", "name")] += 1
         return key
 
+    def add_type(kind, value):
+        """Create the Type node kind|value (one row per key) and return its typeKey."""
+        type_key = f"{kind}|{value}"
+        add_node("types.csv", [type_key, kind, value])
+        return type_key
+
     for row in rows:
         cid, pid = clean(row["idcontrato"]), clean(row["idprocedimento"])
 
@@ -362,6 +548,22 @@ def build(rows):
             iso_date(row.get(c, "")) if c in DATE_COLS else clean(row.get(c, ""))
             for c in PROCEDURE_COLS])
         add("rel_part_of.csv", [cid, pid])
+
+        # Places: EXECUTED_IN from Contract.NUTs, one link per distinct code.
+        blocks, bad = parse_nuts_blocks(row.get("NUTs", ""))
+        place_stats["Contract.NUTs: bad codes"] += bad
+        for code, name in blocks:
+            contract_names.setdefault(code, name)
+            add("rel_executed_in.csv", [cid, "nuts3|" + code])
+
+        # Contract types: one HAS_TYPE per value. Empty cell = no node, no link.
+        # tipoContrato is split on its new lines from the RAW cell (before clean()).
+        for kind in CONTRACT_TYPE_KINDS:
+            raw = row.get(kind, "")
+            values = split_values(raw) if kind in MULTI_VALUE_KINDS else [clean(raw)]
+            for value in values:
+                if value:
+                    add("rel_contract_has_type.csv", [cid, add_type(kind, value)])
 
         # Buyer(s)
         for ent in parse_entities(row.get("adjudicante", "")):
@@ -424,7 +626,31 @@ def build(rows):
 
     for key, record in orgs.items():
         out["organisations.csv"].append([key] + [record[c] for c in ORG_COLS])
-    return out, conflicts
+
+    # Types of Procedure, Announcement, Organisation and AwardCriterion: read from the
+    # finished node rows, so the link always equals the node property. Must run AFTER the
+    # organisation rows are written above. Empty value = no node, no link.
+    for node_file, kind, id_col, rel_file in NODE_TYPE_SOURCES:
+        id_pos, kind_pos = FILES[node_file].index(id_col), FILES[node_file].index(kind)
+        for node_row in out[node_file]:
+            value = clean(node_row[kind_pos])
+            if value:
+                add(rel_file, [node_row[id_pos], add_type(kind, value)])
+
+    # Places: nodes, LOCATED_IN and WITHIN, built from the finished organisation records
+    # (must run AFTER the organisation rows above). Without a reference file all stay empty.
+    if place_ref:
+        node_rows, located_rows, within_rows, stats = build_places(orgs, contract_names, place_ref)
+        for values in node_rows:
+            add_node("places.csv", values)
+        for values in located_rows:
+            add("rel_located_in.csv", values)
+        for values in within_rows:
+            add("rel_within.csv", values)
+        place_stats.update(stats)
+    else:                                         # no reference: executed_in would point to nothing
+        out["rel_executed_in.csv"].clear()
+    return out, conflicts, place_stats
 
 
 # ---------------------------------------------------------------- main
@@ -437,6 +663,8 @@ def main():
     parser.add_argument("--idfile", help="text/CSV file with contract ids, one per line "
                                          "(e.g. exported from Neo4j); skips the greedy pick")
     parser.add_argument("--all", action="store_true", help="use every row of the input")
+    parser.add_argument("--places-ref", default="data/places_ref.csv",
+                        help="CSV exported from Aura: placeKey,kind,code,name,nutsPrefix")
     args = parser.parse_args()
 
     missing = []
@@ -463,7 +691,7 @@ def main():
         print(f"WARNING: {len(not_found)} ids are not in the file (first 10): {not_found[:10]}")
     print(f"Input: {args.input} ({len(rows)} rows used)")
 
-    out, conflicts = build(rows)
+    out, conflicts, place_stats = build(rows, load_place_ref(args.places_ref))
     outdir = args.out or os.path.join("data", "import_" + datetime.now().strftime("%Y%m%d%H%M"))
     os.makedirs(outdir, exist_ok=True)
     print(f"\nWriting to {outdir}/")
@@ -487,6 +715,19 @@ def main():
     print("  organisations with NOID- key:", sum(r[0].startswith("NOID-") for r in out["organisations.csv"]))
     print("  contracts without supplier:",
           len(out["contracts.csv"]) - len({r[0] for r in out["rel_awarded_to.csv"]}))
+    # Type check: Type nodes per kind and HAS_TYPE links per relationship file
+    print("  Type nodes:", len(out["types.csv"]), "| per kind:",
+          dict(sorted(Counter(r[1] for r in out["types.csv"]).items())))
+    print("  HAS_TYPE links:", sum(len(out[f]) for f in TYPE_REL_FILES), "| per file:",
+          {f: len(out[f]) for f in TYPE_REL_FILES})
+    # Place check: nodes per kind, links per file, problems found
+    print("  Place nodes:", len(out["places.csv"]), "| per kind:",
+          dict(sorted(Counter(r[1] for r in out["places.csv"]).items())))
+    print("  EXECUTED_IN:", len(out["rel_executed_in.csv"]), "| LOCATED_IN:",
+          len(out["rel_located_in.csv"]), "| WITHIN:", len(out["rel_within.csv"]))
+    for problem, count in sorted(place_stats.items()):
+        if count:
+            print(f"  PLACE PROBLEM {problem}: {count}")
     if conflicts:
         print("  rows that disagree on a field (first value kept):")
         for (file, column), count in sorted(conflicts.items()):
