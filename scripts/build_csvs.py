@@ -75,8 +75,8 @@ Type nodes (HAS_TYPE)
 
 Place nodes (EXECUTED_IN, LOCATED_IN, WITHIN)
 ---------------------------------------------
-* ONE generic node file, places.csv: placeKey = kind|code, kind (country, nuts1, nuts2, nuts3),
-  code, name. Same rules as the Cypher that was run in Aura (todo L5-L9).
+* ONE generic node file, places.csv: placeKey = kind|code, kind (country, nuts1, nuts2, nuts3,
+  district, municipality), code, name. Same rules as the Cypher that was run in Aura (todo L5-L9).
 * The countries (all 40 of the table), the nuts1 and the nuts2 nodes (names that are not in the
   contract file) come from a REFERENCE FILE, --places-ref (default data/places_ref.csv, columns
   placeKey,kind,code,name,nutsPrefix), exported from Aura. nuts3 nodes come from the data.
@@ -90,6 +90,12 @@ Place nodes (EXECUTED_IN, LOCATED_IN, WITHIN)
   left(code,3), else the country by left(code,2) = nutsPrefix; nuts2 -> nuts1 by left(code,3);
   nuts1 -> country by left(code,2).
 * nuts3 name: the contract-side name wins, then the organisation-side name (a backslash before the slash is removed).
+* Administrative places from Contract.LocalExecucao (kinds district, municipality, and foreign
+  countries without a code), same rules as the make_*_cypher.py scripts that wrote Aura (todo L12).
+  The NODES and the municipality links are computed from EVERY row of the input file (as in
+  Aura); EXECUTED_IN uses only the chosen contracts, one link per distinct target, and is ADDED
+  to the NUTs links. WITHIN: district -> country Portugal, municipality -> district, and
+  municipality -> nuts3 when the share of contracts is >= 0.20 (PTZZZ excluded).
 * The extra property nutsPrefix on country nodes in Aura is not written to places.csv (it was
   only a helper for the WITHIN step).
 
@@ -330,6 +336,116 @@ def parse_nuts_blocks(cell):
     return blocks, bad
 
 
+# Spelling corrections approved on 2026-12-02 (same table as the make_*_cypher.py scripts).
+PLACE_CORRECTIONS = {
+    "Braganca": "Bragança",
+    "Suiça": "Suíça",
+    "Timor Leste": "Timor-Leste",
+    "Oliveira de Azemeis": "Oliveira de Azeméis",
+    "Almodovar": "Almodôvar",
+    "Alfandega da Fé": "Alfândega da Fé",
+    "Freixo Espada a Cinta": "Freixo de Espada à Cinta",
+    "Vila Real Sto Antonio": "Vila Real de Santo António",
+    "Fig. Castelo Rodrigo": "Figueira de Castelo Rodrigo",
+    "Vila Nova de Foz Coa": "Vila Nova de Foz Côa",
+    "Castanheira de Pera": "Castanheira de Pêra",
+    "Angra do Heroismo": "Angra do Heroísmo",
+    "Constancia": "Constância",
+    "Ferreira do Zezere": "Ferreira do Zêzere",
+    "Grandola": "Grândola",
+    "Sta Marta de Penaguião": "Santa Marta de Penaguião",
+    "Pedrogão Grande": "Pedrógão Grande",
+    "República Checa": "Chéquia",
+}
+NO_DISTRICT = "Distrito não determinado"
+NO_MUNICIPALITY = "Concelho não determinado"
+CONTINENT = "Portugal Continental"           # means NUTS 1 PT1, not a district
+MIN_NUTS_SHARE = 0.20                        # municipality -> nuts3 limit
+
+
+def cell_lines(cell):
+    """Non-empty lines of a RAW cell (clean() would remove the line breaks)."""
+    return [l.strip() for l in (cell or "").splitlines() if l.strip()]
+
+
+def place_target(line):
+    """One LocalExecucao line "Country, District, Municipality" -> (type, target).
+    type "key": target is a placeKey; type "country": target is a country NAME."""
+    pieces = [PLACE_CORRECTIONS.get(p.strip(), p.strip()) for p in line.split(", ")]
+    if pieces[0] != "Portugal":
+        return "country", pieces[0]
+    if len(pieces) == 1 or pieces[1] == NO_DISTRICT:
+        return "country", "Portugal"
+    if pieces[1] == CONTINENT:
+        return "key", "nuts1|PT1"
+    if len(pieces) == 2 or pieces[2] == NO_MUNICIPALITY:
+        return "key", "district|" + pieces[1]
+    return "key", f"municipality|{pieces[1]}|{pieces[2]}"
+
+
+def scan_admin_places(rows):
+    """Read EVERY row: collect country names, districts, municipalities and the
+    municipality -> nuts3 links (share of the municipality's contracts >= MIN_NUTS_SHARE).
+    Only contracts with as many NUTs lines as LocalExecucao lines count for the share."""
+    countries, districts, municipalities = set(), set(), set()
+    pair, total = Counter(), Counter()
+    for row in rows:
+        places = cell_lines(row.get("LocalExecucao", ""))
+        for line in set(places):
+            kind, target = place_target(line)
+            if kind == "country":
+                countries.add(target)
+            elif target.startswith(("district|", "municipality|")):
+                parts = target.split("|")
+                districts.add(parts[1])
+                if parts[0] == "municipality":
+                    municipalities.add((parts[1], parts[2]))
+        codes = [l.split(" - ")[0].strip() for l in cell_lines(row.get("NUTs", ""))]
+        if not places or len(places) != len(codes):
+            continue
+        seen = set()
+        for line, code in zip(places, codes):
+            p = line.split(", ")                      # raw spelling, as in the share report
+            if len(p) == 3 and p[0] == "Portugal" and p[1] != NO_DISTRICT:
+                seen.add(((p[1], p[2]), code))
+        total.update({m for m, _ in seen})
+        pair.update(seen)
+    nuts_links = set()
+    for (raw, code), count in pair.items():
+        district, municipality = (PLACE_CORRECTIONS.get(x, x) for x in raw)
+        if (code != "PTZZZ" and (district, municipality) in municipalities
+                and round(count / total[raw], 4) >= MIN_NUTS_SHARE):
+            nuts_links.add((district, municipality, code))
+    return {"countries": countries, "districts": districts,
+            "municipalities": municipalities, "nuts_links": nuts_links}
+
+
+def add_admin_places(admin, nodes, within, country_by_name, stats):
+    """Add the LocalExecucao nodes and their WITHIN rows to `nodes` and `within`."""
+    for name in sorted(admin["countries"]):
+        if name not in country_by_name:               # no code in the data: key by name
+            key = "country|" + name
+            nodes[key] = [key, "country", "", name]
+            country_by_name[name] = key
+    portugal = country_by_name.get("Portugal")
+    for district in sorted(admin["districts"]):
+        key = "district|" + district
+        nodes[key] = [key, "district", "", district]
+        if portugal:
+            within.append([key, portugal])
+        else:
+            stats["places without a parent"] += 1
+    for district, municipality in sorted(admin["municipalities"]):
+        key = f"municipality|{district}|{municipality}"
+        nodes[key] = [key, "municipality", "", municipality]
+        within.append([key, "district|" + district])
+    for district, municipality, code in sorted(admin["nuts_links"]):
+        if "nuts3|" + code in nodes:
+            within.append([f"municipality|{district}|{municipality}", "nuts3|" + code])
+        else:
+            stats["municipality links to a missing nuts3 node"] += 1
+
+
 def load_place_ref(path):
     """Read the reference file exported from Aura: placeKey,kind,code,name,nutsPrefix."""
     if not path or not os.path.exists(path):
@@ -339,14 +455,14 @@ def load_place_ref(path):
         return {r["placeKey"]: r for r in csv.DictReader(handle)}
 
 
-def build_places(orgs, contract_names, place_ref):
+def build_places(orgs, contract_names, place_ref, admin=None):
     """Build the Place nodes and the LOCATED_IN and WITHIN rows from the finished organisation
     records (`orgs`) and the names found in Contract.NUTs (`contract_names`: code -> name).
-    Returns (node_rows, located_rows, within_rows, stats)."""
+    Returns (node_rows, located_rows, within_rows, country_by_name, stats)."""
     stats = Counter()
     nodes = {}                    # placeKey -> [placeKey, kind, code, name]
     prefix_to_country = {}        # NUTS prefix (PT) -> country code (PRT)
-    country_by_name = {}          # Portuguese country name -> country code
+    country_by_name = {}          # Portuguese country name -> placeKey
 
     # Countries, nuts1 and nuts2 come from the reference file (all of them, as in Aura).
     for ref in place_ref.values():
@@ -355,7 +471,7 @@ def build_places(orgs, contract_names, place_ref):
         if ref["kind"] == "country":
             if ref.get("nutsPrefix"):
                 prefix_to_country[ref["nutsPrefix"]] = ref["code"]
-            country_by_name[ref["name"]] = ref["code"]
+            country_by_name[ref["name"]] = ref["placeKey"]
 
     def ensure(code, name):
         """Create the node for this code if missing; a name already set is never replaced."""
@@ -389,7 +505,7 @@ def build_places(orgs, contract_names, place_ref):
         if rec["codPais"]:
             target = "country|" + rec["codPais"]
         elif rec["Pais"] and rec["Pais"] in country_by_name:
-            target = "country|" + country_by_name[rec["Pais"]]
+            target = country_by_name[rec["Pais"]]
         else:
             target = None
         if target in nodes:
@@ -399,7 +515,7 @@ def build_places(orgs, contract_names, place_ref):
 
     within = []
     for key, (_, kind, code, _name) in nodes.items():
-        if kind == "country":
+        if kind not in ("nuts1", "nuts2", "nuts3"):    # admin places are linked separately
             continue
         candidates = {"nuts3": [("nuts2", code[:4]), ("nuts1", code[:3])],
                       "nuts2": [("nuts1", code[:3])], "nuts1": []}[kind]
@@ -410,7 +526,9 @@ def build_places(orgs, contract_names, place_ref):
             within.append([key, parent])
         else:
             stats["places without a parent"] += 1
-    return list(nodes.values()), located, within, stats
+    if admin:
+        add_admin_places(admin, nodes, within, country_by_name, stats)
+    return list(nodes.values()), located, within, country_by_name, stats
 
 
 # ---------------------------------------------------------------- choosing rows
@@ -487,7 +605,7 @@ def load_rows(path, ids):
 
 
 # ---------------------------------------------------------------- building CSV rows
-def build(rows, place_ref=None):
+def build(rows, place_ref=None, admin=None):
     """Turn the chosen contract rows into the rows of every output file."""
     out = {name: [] for name in FILES}
     seen = {name: set() for name in FILES}       # relationship files: no duplicate rows
@@ -496,6 +614,7 @@ def build(rows, place_ref=None):
     conflicts = Counter()                        # (file, column) -> disagreements between rows
     contract_names = {}                          # NUTS code -> name seen in Contract.NUTs (first wins)
     place_stats = Counter()                      # problems found while building places
+    local_targets = []                           # (idcontrato, type, target) from LocalExecucao
 
     def add(file, values):
         key = tuple(values)
@@ -555,6 +674,10 @@ def build(rows, place_ref=None):
         for code, name in blocks:
             contract_names.setdefault(code, name)
             add("rel_executed_in.csv", [cid, "nuts3|" + code])
+
+        # Places from LocalExecucao: resolved after the Place nodes exist (see below).
+        for line in cell_lines(row.get("LocalExecucao", "")):
+            local_targets.append((cid,) + place_target(line))
 
         # Contract types: one HAS_TYPE per value. Empty cell = no node, no link.
         # tipoContrato is split on its new lines from the RAW cell (before clean()).
@@ -640,7 +763,8 @@ def build(rows, place_ref=None):
     # Places: nodes, LOCATED_IN and WITHIN, built from the finished organisation records
     # (must run AFTER the organisation rows above). Without a reference file all stay empty.
     if place_ref:
-        node_rows, located_rows, within_rows, stats = build_places(orgs, contract_names, place_ref)
+        node_rows, located_rows, within_rows, country_by_name, stats = build_places(
+            orgs, contract_names, place_ref, admin)
         for values in node_rows:
             add_node("places.csv", values)
         for values in located_rows:
@@ -648,6 +772,12 @@ def build(rows, place_ref=None):
         for values in within_rows:
             add("rel_within.csv", values)
         place_stats.update(stats)
+        for cid, kind, target in local_targets:        # add() drops repeated links
+            key = country_by_name.get(target) if kind == "country" else target
+            if key in node_index["places.csv"]:
+                add("rel_executed_in.csv", [cid, key])
+            else:
+                place_stats["LocalExecucao lines without a Place"] += 1
     else:                                         # no reference: executed_in would point to nothing
         out["rel_executed_in.csv"].clear()
     return out, conflicts, place_stats
@@ -691,7 +821,13 @@ def main():
         print(f"WARNING: {len(not_found)} ids are not in the file (first 10): {not_found[:10]}")
     print(f"Input: {args.input} ({len(rows)} rows used)")
 
-    out, conflicts, place_stats = build(rows, load_place_ref(args.places_ref))
+    place_ref = load_place_ref(args.places_ref)
+    admin = None
+    if place_ref:
+        print("Reading every row for the LocalExecucao places (can take a minute)...")
+        with open_input(args.input) as handle:
+            admin = scan_admin_places(csv.DictReader(handle))
+    out, conflicts, place_stats = build(rows, place_ref, admin)
     outdir = args.out or os.path.join("data", "import_" + datetime.now().strftime("%Y%m%d%H%M"))
     os.makedirs(outdir, exist_ok=True)
     print(f"\nWriting to {outdir}/")
