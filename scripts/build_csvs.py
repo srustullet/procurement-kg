@@ -48,7 +48,7 @@ New in the full model
 * Organisation key = tax number, or "NOID-" + normalised name (lowercase, no accents or
   punctuation, spaces collapsed). Replaces the practice rule "NOTAX-" + sha1(NAME).
 * Extra relationships: BID_ON (concorrentes), INVITED_TO (EntidadesConvidadas),
-  PUBLISHED_IN (announcement), UNDER (framework agreement), HAS_CPV {valor, principal}.
+  PUBLISHED_IN (announcement), UNDER (framework agreement), HAS_CPV {valor, cpvObjeto}.
 * Lotes lines are AWARD CRITERIA: Lot (idprocedimento|numLot) -> AwardCriterion.
 * award_criteria.csv also carries idprocedimento and numLot as separate columns (the parts of
   criterionKey), so they can be separate properties on the node.
@@ -70,7 +70,7 @@ FIELD NAMES THAT HAD PROBLEMS (old name in the importer / practice script -> nam
   Organisation  id -> key (now a STRING, not an integer); taxNumber -> nif; country -> codPais;
                 nutsCode -> NUTsCod; nutsDesc -> NUTsDesc
   FrameworkAgreement  description -> DescrAcordoQuadro
-  Relationships orgId -> key; pme -> PME; cpvObjeto -> principal (true/false); cpvValue -> valor;
+  Relationships orgId -> key; pme -> PME; cpvObjeto kept as original CPVObjeto text (derived principal removed); cpvValue -> valor;
                 ANNOUNCED_IN -> PUBLISHED_IN; SUPPLIED_BY -> AWARDED_TO; UNDER_FRAMEWORK -> UNDER
   Files         contract.csv -> contracts.csv, sourcing_event.csv -> procedures.csv,
                 organisation.csv -> organisations.csv, rel_announced_in -> rel_published_in,
@@ -133,7 +133,7 @@ FILES = {
     "rel_part_of.csv": ["idcontrato", "idprocedimento"],
     "rel_bought_by.csv": ["idcontrato", "key"],
     "rel_awarded_to.csv": ["idcontrato", "key", "PME"],
-    "rel_has_cpv.csv": ["idcontrato", "cpvID", "valor", "principal"],
+    "rel_has_cpv.csv": ["idcontrato", "cpvID", "valor", "cpvObjeto"],
     "rel_bid_on.csv": ["key", "idprocedimento"],
     "rel_invited_to.csv": ["key", "idprocedimento"],
     "rel_published_in.csv": ["idcontrato", "IDAnuncio"],
@@ -379,13 +379,14 @@ def build(rows):
                 "atividadeEntidade": ent.get("atividadeEntidade", "")})
             add("rel_awarded_to.csv", [cid, key, ent.get("adjudicatarioPME", "")])
 
-        # CPV codes: valor and principal live on the relationship
+        # CPV codes: valor and cpvObjeto live on the relationship
         for ent in parse_entities(row.get("CPV", "")):
             cpv = ent.get("cpvID", "")
             if cpv:
                 add_node("cpv.csv", [cpv, ent.get("cpvdescricao", "")])
-                principal = "true" if ent.get("CPVObjeto", "").lower() == "principal" else "false"
-                add("rel_has_cpv.csv", [cid, cpv, ent.get("cpvValor", ""), principal])
+                # cpvObjeto = original subfield CPVObjeto ("Principal" / "Complementar"), kept as text.
+                # The derived true/false "principal" was removed: it duplicated this value.
+                add("rel_has_cpv.csv", [cid, cpv, ent.get("cpvValor", ""), ent.get("CPVObjeto", "")])
 
         # Bidders and invited entities point to the PROCEDURE
         for tax, name in parse_bidders(row.get("concorrentes", "")):
