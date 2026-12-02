@@ -41,7 +41,6 @@ Python 3 in a virtual environment:
 - `scripts/` download, conversion, profiling, packed-column, schema and CSV build scripts
 - `data/data-dictionary.md` the data dictionary (raw data files are git-ignored)
 - `docs/` column profile and packed-column report
-- The `.py` and `.sh` files at the root are identical copies of `scripts/` (to clean up)
 
 ## Known notes
 - Several columns (`adjudicante`, `adjudicatarios`, `CPV`, `Lotes`, `EntidadesConvidadas`) pack many fields into one cell as `key=value|key=value`. They must be split before loading.
