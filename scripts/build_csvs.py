@@ -50,6 +50,8 @@ New in the full model
 * Extra relationships: BID_ON (concorrentes), INVITED_TO (EntidadesConvidadas),
   PUBLISHED_IN (announcement), UNDER (framework agreement), HAS_CPV {valor, principal}.
 * Lotes lines are AWARD CRITERIA: Lot (idprocedimento|numLot) -> AwardCriterion.
+* award_criteria.csv also carries idprocedimento and numLot as separate columns (the parts of
+  criterionKey), so they can be separate properties on the node.
 
 FIELD NAMES THAT HAD PROBLEMS (old name in the importer / practice script -> name used now)
 ------------------------------------------------------------------------------------------
@@ -124,7 +126,10 @@ FILES = {
     "announcements.csv": ["IDAnuncio", "nAnuncio", "TipoAnuncio", "idINCM"],
     "framework_agreements.csv": ["numAcordoQuadro", "DescrAcordoQuadro"],
     "lots.csv": ["lotKey", "numLot", "designacaoLote", "NumPropostas"],
-    "award_criteria.csv": ["criterionKey"] + CRITERION_COLS,
+    # criterionKey = idprocedimento|numLot|criterioLote (or #position). The first two parts are
+    # ALSO written as their own columns, so the Importer can store them as separate properties
+    # (the key itself must be typed String in the Importer, never string[]).
+    "award_criteria.csv": ["criterionKey", "idprocedimento", "numLot"] + CRITERION_COLS,
     "rel_part_of.csv": ["idcontrato", "idprocedimento"],
     "rel_bought_by.csv": ["idcontrato", "key"],
     "rel_awarded_to.csv": ["idcontrato", "key", "PME"],
@@ -413,7 +418,7 @@ def build(rows):
                 add_node("lots.csv", [lot_key, num_lot, ent.get("designacaoLote", ""), ent.get("NumPropostas", "")])
                 add("rel_has_lot.csv", [pid, lot_key])
             crit_key = f"{lot_key}|{ent.get('criterioLote') or '#' + str(position)}"
-            add_node("award_criteria.csv", [crit_key] + [ent.get(c, "") for c in CRITERION_COLS])
+            add_node("award_criteria.csv", [crit_key, pid, num_lot] + [ent.get(c, "") for c in CRITERION_COLS])
             add("rel_has_criterion.csv", [lot_key, crit_key])
 
     for key, record in orgs.items():
