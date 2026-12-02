@@ -2,3 +2,4 @@ data/
 .venv/
 .env
 scripts/.env
+__pycache__/
